@@ -635,3 +635,90 @@ test "blank scans, regex probes and heredoc budgets agree with larger bounds" (s
         spend("sh", line)
     }
 }
+
+test "script hashbang is a comment only at beginning of file" {
+    let shebang = "#!/usr/bin/env node"
+    for name in ["js", "ts", "jsx", "tsx", "mjs"] {
+        // Fresh lexer: single Comment span across lex_line, budgeted scan, and next() walk.
+        single(name, shebang, .Comment)
+
+        let stepped = start(name)
+        let run = next(mut stepped, shebang, 0)
+        assert run == Run { end: shebang.len(), tone: .Comment }
+        let line_lex = start(name)
+        let direct_spans: Vec<Span> = Vec.new()
+        lex_line(mut line_lex, shebang, mut direct_spans)
+        assert direct_spans.len() == 1
+        assert direct_spans[0].tone is .Comment
+        assert stepped == line_lex
+
+        // Shared lexer: line 1 hashbang is Comment, line 2 normal code and line 2 #!x are not.
+        let code_lex = start(name)
+        whole(mut code_lex, shebang, .Comment)
+        tokens(mut code_lex, "console.log(\"Hello\");", [
+            ("console", .Variable), ("\"Hello\"", .StringLit)
+        ])
+
+        let shared = start(name)
+        whole(mut shared, shebang, .Comment)
+        let line2 = checked(mut shared, "#!x")
+        assert line2.len() > 1
+        assert !(line2[0].tone is .Comment)
+        shared.reset()
+        assert shared == start(name)
+        whole(mut shared, "#!x", .Comment)
+
+        // Empty first line consumes BOF.
+        let after_empty = start(name)
+        assert checked(mut after_empty, "").len() == 0
+        let empty_l2 = checked(mut after_empty, "#!x")
+        assert empty_l2.len() > 1
+        assert !(empty_l2[0].tone is .Comment)
+
+        // Ordinary first line consumes BOF.
+        let after_ord = start(name)
+        let _ = checked(mut after_ord, "foo();")
+        let ord_l2 = checked(mut after_ord, "#!x")
+        assert ord_l2.len() > 1
+        assert !(ord_l2[0].tone is .Comment)
+
+        // Indented hashbang on line 1 is not a comment.
+        let indented = scan(name, " #!x")
+        assert indented.len() > 1
+        assert indented[0] == Span { start: 0, end: 1, tone: .Space }
+        assert !(indented[1].tone is .Comment)
+
+        // Untracked jump on a fresh hashbang line suppresses regex and consumes BOF.
+        let jumped = start(name)
+        let jrun = next(mut jumped, shebang, 2)
+        assert jrun == Run { end: 3, tone: .Operator }
+        assert jumped.next_at == SYNTAX_NEXT_NONE
+
+        // Same jump after BOF is consumed keeps normal regex probing.
+        let non_bof = start(name)
+        assert checked(mut non_bof, "").len() == 0
+        assert next(mut non_bof, shebang, 2) == Run { end: 10, tone: .StringLit }
+
+        // Past-EOF on a fresh lexer preserves BOF and equality with start(name).
+        let eof = start(name)
+        assert next(mut eof, "", 5) == Run { end: 0, tone: .Plain }
+        assert eof == start(name)
+        whole(mut eof, shebang, .Comment)
+
+        // Unchanged script comments, strings with slashes, and regexes.
+        single(name, "// c", .Comment)
+        single(name, "\"/usr/bin\"", .StringLit)
+        expect(name, "return /x/", [("return", .Keyword), ("/x/", .StringLit)])
+    }
+
+    // Non-script '#' handling remains unchanged across lines.
+    for pair in [("sh", "#!/bin/sh"), ("py", "#!/usr/bin/env python3")] {
+        let (name, head) = pair
+        let lex = start(name)
+        whole(mut lex, head, .Comment)
+        whole(mut lex, "# note", .Comment)
+    }
+    let c_lex = start("c")
+    tokens(mut c_lex, "#include <stdio.h>", [("#include", .Keyword)])
+    tokens(mut c_lex, "#define X 1", [("#define", .Keyword)])
+}

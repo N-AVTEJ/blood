@@ -251,8 +251,13 @@ priv const SYNTAX_WS_FOR_BITS: u32 = 8u32
 /// Extended `for (...)` header depth cap combining `WsCtx.masks` bits 24..31 and `Lexer.flags` bits 1..7.
 priv const SYNTAX_WS_FOR_EXT_BITS: u32 = 15u32
 
-/// Sentinel `Lexer.next_at` value when no contiguous `next` cursor is active outside
-/// `State.Template` (bit 31 stays clear so tagged template spill words never collide with it).
+/// Sentinel `Lexer.next_at` values when no contiguous `next` cursor is active outside
+/// `State.Template` (bit 31 stays clear so tagged template spill words never collide with them):
+/// - `SYNTAX_NEXT_BOF`: initial `.WebScript` beginning-of-file state (eligible for a `#!` hashbang
+///   comment at byte 0 of line 1; cleared on any line or untracked jump).
+/// - `SYNTAX_NEXT_MISMATCH`: poisoned mid-line cursor awaiting the next line start or `lex_line`.
+/// - `SYNTAX_NEXT_NONE`: invalidated non-contiguous cursor.
+priv const SYNTAX_NEXT_BOF: u32 = 0x7FFF_FFFDu32
 priv const SYNTAX_NEXT_MISMATCH: u32 = 0x7FFF_FFFEu32
 priv const SYNTAX_NEXT_NONE: u32 = 0x7FFF_FFFFu32
 /// `Lexer.next_at` bit 31 tagging a `State.Template` `for`-header spill word so a manually
@@ -424,8 +429,9 @@ pub struct Lexer {
     pub language: Lang = .Plain
     priv flags: u8 = 0u8
     priv tpl_block: u16 = 0u16
-    /// Mid-line contiguous `next` cursor offset (`0` at EOL, `SYNTAX_NEXT_NONE` when invalidated)
-    /// outside `State.Template`. While `state` is a `.WebScript` `State.Template` (which only pauses
+    /// Mid-line contiguous `next` cursor offset (`0` at EOL, `SYNTAX_NEXT_BOF` at initial
+    /// `.WebScript` beginning-of-file, `SYNTAX_NEXT_MISMATCH` when poisoned, `SYNTAX_NEXT_NONE`
+    /// when invalidated) outside `State.Template`. While `state` is a `.WebScript` `State.Template` (which only pauses
     /// at EOL), bit 31 is `SYNTAX_TPL_NEXT_TAG` (non-contiguous calls eagerly reset outer `ws`),
     /// and bits 0..30 spill up to 31 overflow bits of the concatenated `for`-header bitmask (8 in
     /// `ctrl_mask[24..31]`, 8..=56 in unused `next_fp` outer-slot bytes, and up to 31 in `next_at[0..30]`:
@@ -794,7 +800,11 @@ priv fn Lexer.tpl_for_hi(lexer: Lexer) -> u32 {
 }
 
 priv fn Lexer.is_next_at_zero(lexer: Lexer) -> bool {
-    lexer.has_tpl_decl() || lexer.next_at == 0u32
+    lexer.has_tpl_decl() || lexer.next_at == 0u32 || lexer.next_at == SYNTAX_NEXT_BOF
+}
+
+priv fn Lexer.is_bof(lexer: Lexer) -> bool {
+    (lexer.language is .WebScript) && lexer.next_at == SYNTAX_NEXT_BOF
 }
 
 priv fn Lexer.clear_next_at(mut lexer: Lexer) {
@@ -824,9 +834,12 @@ priv fn Lexer.set_next_mismatch(mut lexer: Lexer) {
 }
 
 /// True when a WebScript lexer outside `State.Template` currently holds either an unfinished
-/// mid-line cursor (`0 < next_at < SYNTAX_NEXT_MISMATCH`) or `SYNTAX_NEXT_MISMATCH`.
+/// mid-line cursor (`0 < next_at < SYNTAX_NEXT_BOF`) or `SYNTAX_NEXT_MISMATCH`.
 priv fn Lexer.ws_has_live_or_mismatch(lexer: Lexer) -> bool {
-    !(lexer.state is State.Template { .. }) && lexer.next_at != 0u32 && lexer.next_at <= SYNTAX_NEXT_MISMATCH
+    !(lexer.state is State.Template { .. })
+        && lexer.next_at != 0u32
+        && lexer.next_at != SYNTAX_NEXT_BOF
+        && lexer.next_at <= SYNTAX_NEXT_MISMATCH
 }
 
 /// Invalidates an unfinished WebScript cursor on a past-EOF (or UTF-8-aligned-to-EOF) call,
@@ -2688,6 +2701,10 @@ priv fn syntax_normal(mut lexer: Lexer, bytes: [u8], line: str, at: u64, n: u64,
         while j < n && !syntax_is_space(bytes[j]) { j += 1u64 }
         return Run { end: j, tone: .Plain }
     }
+    if (lang is .WebScript) && at == 0u64 && lexer.is_bof()
+        && byte == 35u8 && n >= 2u64 && bytes[1u64] == 33u8 {
+        return Run { end: n, tone: .Comment }
+    }
     if has_slash_comment(lang)
         && byte == 47u8 && at + 1u64 < n && bytes[at + 1u64] == 47u8 {
         let ce: u64 = if lang is .WebScript { syntax_ws_line_comment_end(bytes, at + 2u64, n) } else { n }
@@ -2877,15 +2894,21 @@ priv fn syntax_normal(mut lexer: Lexer, bytes: [u8], line: str, at: u64, n: u64,
     Run { end: syntax_align(bytes, at + 1u64, n), tone: .Plain }
 }
 
+priv fn syntax_initial_next_at(lang: Lang) -> u32 {
+    if lang is .WebScript { SYNTAX_NEXT_BOF } else { 0u32 }
+}
+
 /// Start lexing a line stream for the named language.
 /// JSX closing-tag disambiguation (`</tag>`) is enabled only for `jsx` and `tsx` (not `js`/`ts`).
 pub fn start(language: str) -> Lexer {
     let (lo, hi) = syntax_trim_bounds(language)
     let is_jsx: bool = lo < hi
         && (syntax_word_ci(language[lo..hi], "jsx") || syntax_word_ci(language[lo..hi], "tsx"))
+    let lang: Lang = lang_from_name(language)
     Lexer {
-        language: lang_from_name(language),
+        language: lang,
         flags: if is_jsx { SYNTAX_FLAG_JSX } else { 0u8 },
+        next_at: syntax_initial_next_at(lang),
         state: .Normal,
     }
 }
@@ -2898,6 +2921,7 @@ pub fn Lexer.reset(mut lexer: Lexer) {
     lexer = Lexer {
         language: lang,
         flags: keep_flags,
+        next_at: syntax_initial_next_at(lang),
         state: .Normal,
     }
 }
@@ -3130,8 +3154,9 @@ priv fn syntax_next_inner(mut lexer: Lexer, line: str, start_at: u64, mut regex_
     if at >= n { return Run { end: n, tone: .Plain } }
     if !use_ctx && (lexer.state is .Normal) && (lexer.language is .WebScript) && bytes[at] == 47u8 {
         let is_cmt: bool = at + 1u64 < n && (bytes[at + 1u64] == 47u8 || bytes[at + 1u64] == 42u8)
+        let in_hashbang: bool = lexer.is_bof() && n >= 2u64 && bytes[0u64] == 35u8 && bytes[1u64] == 33u8
         let jsx: bool = lexer.is_jsx()
-        let ok: bool = !is_cmt && syntax_ws_regex_allowed(bytes, line, at, n, jsx)
+        let ok: bool = !is_cmt && !in_hashbang && syntax_ws_regex_allowed(bytes, line, at, n, jsx)
         return syntax_normal(mut lexer, bytes, line, at, n, mut regex_budget, ok, false, false)
     }
     if !use_ctx && ((lexer.state is .Normal) || (lexer.state is State.HeredocPending { .. }))
@@ -3562,7 +3587,7 @@ pub fn next(mut lexer: Lexer, line: str, start_at: u64) -> Run {
     let not_tpl: bool = !(lexer.state is State.Template { .. })
     let cursor_match: bool = at > 0u64
         && not_tpl
-        && prev_next_at < SYNTAX_NEXT_MISMATCH
+        && prev_next_at < SYNTAX_NEXT_BOF
         && prev_next_at.to_u64() == at
     let ahead_old: u64 = if cursor_match && !full_line_hash {
         lexer.tpl_block.to_u64() & SYNTAX_WS_AHEAD_MASK
@@ -3643,7 +3668,7 @@ pub fn next(mut lexer: Lexer, line: str, start_at: u64) -> Run {
                 lexer.clear_ws_line_start()
                 lexer.clear_next_fp()
                 lexer.clear_next_at()
-            } else if !(lexer.state is State.Template { .. }) && end < SYNTAX_NEXT_MISMATCH.to_u64() {
+            } else if !(lexer.state is State.Template { .. }) && end < SYNTAX_NEXT_BOF.to_u64() {
                 lexer.next_at = end.to_u32()
                 if !full_line_hash {
                     let base_h: u64 = if n - end > 4u64 { end + 4u64 } else { n }
