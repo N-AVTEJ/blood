@@ -756,6 +756,16 @@ priv fn lex_one(
                     if (is_ascii_word(c2) && (c2 < '0' || c2 > '9')) || c2 >= 128u8 {
                         let hi = lex_ascii_word_end(bytes, lo + 2u64)?
                         return (Tok.Word, hi)
+                    } else if c2 >= '0' && c2 <= '9' {
+                        let hi: u64 = lo + 2u64
+                        while hi < n && is_ascii_word(bytes[hi]) {
+                            hi = hi + 1u64
+                        }
+                        fail parse_gap_span(
+                            TextSpan { lo: lo.to_u32(), hi: hi.to_u32() },
+                            Code.Syntax,
+                            "identifier after `r#` must start with a letter or `_`",
+                        )
                     }
                 }
                 if raw_string_quote(bytes, lo) != 0u64 {

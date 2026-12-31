@@ -55,7 +55,7 @@ test "lexer refuses unrepresented comments names and tokens" {
     assert lex_refused_at("café", 3);
     assert lex_refused_at("r#café", 5);
     assert parse_lex("r#let")?[0].text == "r#let";
-    assert lex_refused_at("r#1", 1);
+    assert lex_refused_at("r#1", 0);
     assert lex_refused_at("a::b", 1);
     assert lex_refused_at("`", 0)
 }
@@ -308,7 +308,7 @@ test "lexer reads raw strings as Tok.Quoted while keeping raw identifiers intact
     assert parse_lex("r#_x")?[0].kind is Tok.Word
     assert parse_lex("r#_x")?[0].text == "r#_x"
     assert lex_refused_at("r#", 1)
-    assert lex_refused_at("r#1", 1)
+    assert lex_refused_at("r#1", 0)
     assert lex_refused_at("r##", 1)
     assert lex_refused_at("r##let", 1)
     assert lex_refused_at("r#\"a\"##", 6)
@@ -573,5 +573,44 @@ test "Rust #[...] hints translate known attributes and derives to valid Blood fo
         assert diags.len() == 1
         assert diags[0].code is Code.Syntax
         assert refusal_word(diags[0]) == "${prefix}${want}"
+    }
+}
+
+test "raw identifiers starting with a digit report an identifier-start diagnostic" {
+    let want = "identifier after `r#` must start with a letter or `_`"
+    let hash_msg = "`#` starts no Blood token; attributes are written `@name(k: v)`"
+    for (src, lo, hi) in [
+        ("r#0x", 0u32, 4u32),
+        ("r#1a", 0u32, 4u32),
+        ("r#9", 0u32, 3u32),
+        ("r#0\u{00E9}", 0u32, 3u32),
+        ("let r#0x = 1u64", 4u32, 8u32),
+    ] {
+        let lex_diags = try { parse_lex(src)?; [] } catch { Rejected { diags } => diags }
+        assert lex_diags.len() == 1
+        assert lex_diags[0].code is Code.Syntax
+        assert refusal_span(lex_diags[0]) == (lo, hi)
+        assert refusal_word(lex_diags[0]) == want
+    }
+    let parse_diags = try { let _ = parse("fn f() { let r#0x = 1u64 }")?; [] } catch { Rejected { diags } => diags }
+    assert parse_diags.len() == 1
+    assert parse_diags[0].code is Code.Syntax
+    assert refusal_span(parse_diags[0]) == (13u32, 17u32)
+    assert refusal_word(parse_diags[0]) == want
+
+    // Valid raw identifiers remain accepted.
+    assert parse_lex("r#_")?[0].text == "r#_"
+    assert parse_lex("r#foo")?[0].text == "r#foo"
+    assert parse_lex("r#a0")?[0].text == "r#a0"
+    let ok = parse("fn f() { let r#_ = 1u64\n let r#foo = 1u64 }")?
+    assert ok.items.len() == 1
+
+    // Non-digit `r#` sequences stay `r` followed by `#`.
+    for src in ["r#", "r# ", "r#+", "r##", "r##let"] {
+        let diags = try { parse_lex(src)?; [] } catch { Rejected { diags } => diags }
+        assert diags.len() == 1
+        assert diags[0].code is Code.Syntax
+        assert refusal_span(diags[0]) == (1u32, 1u32)
+        assert refusal_word(diags[0]) == hash_msg
     }
 }

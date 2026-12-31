@@ -676,6 +676,8 @@ test "interpolation holes skip escaped r# identifiers before b/c/r string scans"
     assert string_test_message("\"$${r#caf\u{00E9}}\"", 40u32) == non_ascii_msg
     assert string_test_bad("\"$${r#\u{00E9}}\"", 40u32, 45u32)
     assert string_test_message("\"$${r#\u{00E9}}\"", 40u32) == non_ascii_msg
-    assert string_test_bad("\"$${r#123}\"", 40u32, 44u32)
+    let digit_msg = "identifier after `r#` must start with a letter or `_`"
+    assert string_test_bad("\"$${r#123}\"", 40u32, 43u32)
+    assert string_test_bad_message("\"$${r#123}\"", 40u32, 43u32) == digit_msg
     assert string_test_bad("\"$${r#", 40u32, 41u32)
 }
